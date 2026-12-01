@@ -69,6 +69,10 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 #include <unordered_map>
 #include <vector>
 
+#ifndef ABM_GETAUTOHIDEBAREX
+#define ABM_GETAUTOHIDEBAREX 0x0000000b
+#endif
+
 // ---------------------------------------------------------------------------
 // Settings and State
 // ---------------------------------------------------------------------------
@@ -105,6 +109,20 @@ static void LoadSettings() {
 // Window Geometry Inspection & Clamping
 // ---------------------------------------------------------------------------
 
+static bool HasAutoHideTaskbarOnEdge(HMONITOR hMon, UINT edge) {
+    MONITORINFO mi = {sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        return false;
+    }
+
+    APPBARDATA abd = {sizeof(APPBARDATA)};
+    abd.uEdge = edge;
+    abd.rc = mi.rcMonitor;
+
+    HWND hAutoHide = (HWND)SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &abd);
+    return hAutoHide != nullptr;
+}
+
 static void CheckAndClampWindow(HWND hwnd) {
     HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if (!hMon) {
@@ -126,29 +144,44 @@ static void CheckAndClampWindow(HWND hwnd) {
     int adjustLeft = 0;
     int adjustTop = 0;
 
+    // Bottom edge check: compute gap first, query taskbar only if gap in range
     if (g_settings.clampBottom) {
         int gapBottom = mi.rcWork.bottom - rcFrame.bottom;
         if (gapBottom > 0 && gapBottom <= g_settings.maxGapCompensationPx) {
-            adjustBottom = gapBottom;
+            bool skipBottom = g_settings.preserveAutoHideTaskbar && HasAutoHideTaskbarOnEdge(hMon, ABE_BOTTOM);
+            if (!skipBottom) {
+                adjustBottom = gapBottom;
+            }
         }
     }
 
+    // Side edges check
     if (g_settings.clampSides) {
         int gapLeft = rcFrame.left - mi.rcWork.left;
         if (gapLeft > 0 && gapLeft <= g_settings.maxGapCompensationPx) {
-            adjustLeft = gapLeft;
+            bool skipLeft = g_settings.preserveAutoHideTaskbar && HasAutoHideTaskbarOnEdge(hMon, ABE_LEFT);
+            if (!skipLeft) {
+                adjustLeft = gapLeft;
+            }
         }
 
         int gapRight = mi.rcWork.right - rcFrame.right;
         if (gapRight > 0 && gapRight <= g_settings.maxGapCompensationPx) {
-            adjustRight = gapRight;
+            bool skipRight = g_settings.preserveAutoHideTaskbar && HasAutoHideTaskbarOnEdge(hMon, ABE_RIGHT);
+            if (!skipRight) {
+                adjustRight = gapRight;
+            }
         }
     }
 
+    // Top edge check
     if (g_settings.clampTop) {
         int gapTop = rcFrame.top - mi.rcWork.top;
         if (gapTop > 0 && gapTop <= g_settings.maxGapCompensationPx) {
-            adjustTop = gapTop;
+            bool skipTop = g_settings.preserveAutoHideTaskbar && HasAutoHideTaskbarOnEdge(hMon, ABE_TOP);
+            if (!skipTop) {
+                adjustTop = gapTop;
+            }
         }
     }
 
