@@ -123,7 +123,56 @@ static bool HasAutoHideTaskbarOnEdge(HMONITOR hMon, UINT edge) {
     return hAutoHide != nullptr;
 }
 
+static bool IsShellOrDesktopWindow(HWND hwnd) {
+    WCHAR className[64];
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) > 0) {
+        if (wcscmp(className, L"Progman") == 0 ||
+            wcscmp(className, L"WorkerW") == 0 ||
+            wcscmp(className, L"Shell_TrayWnd") == 0 ||
+            wcscmp(className, L"Shell_SecondaryTrayWnd") == 0 ||
+            wcscmp(className, L"Windows.UI.Core.CoreWindow") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void CheckAndClampWindow(HWND hwnd) {
+    // Only inspect top-level windows
+    if (GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        return;
+    }
+
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+
+    // Reset adjustment count if window is no longer maximized
+    if (!IsZoomed(hwnd)) {
+        auto it = g_adjustStates.find(hwnd);
+        if (it != g_adjustStates.end()) {
+            it->second.adjustCount = 0;
+        }
+        return;
+    }
+
+    if (IsShellOrDesktopWindow(hwnd)) {
+        return;
+    }
+
+    DWORD now = GetTickCount();
+    auto& state = g_adjustStates[hwnd];
+
+    // Throttle adjustments per window to avoid rapid updates
+    if (now - state.lastAdjustTick < 250) {
+        return;
+    }
+
+    // Break potential loops if an application resists external sizing
+    if (state.adjustCount >= 3) {
+        return;
+    }
+
     HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if (!hMon) {
         return;
@@ -190,6 +239,9 @@ static void CheckAndClampWindow(HWND hwnd) {
         if (!GetWindowRect(hwnd, &rcWindow)) {
             return;
         }
+
+        state.lastAdjustTick = now;
+        state.adjustCount++;
 
         int newLeft = rcWindow.left - adjustLeft;
         int newTop = rcWindow.top - adjustTop;
