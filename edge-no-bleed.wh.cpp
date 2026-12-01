@@ -257,3 +257,76 @@ static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
     CheckAndClampWindow(hwnd);
     return TRUE;
 }
+
+static void CALLBACK WinEventProc(
+    HWINEVENTHOOK hWinEventHook,
+    DWORD event,
+    HWND hwnd,
+    LONG idObject,
+    LONG idChild,
+    DWORD idEventThread,
+    DWORD dwmsEventTime
+) {
+    if (idObject == OBJID_WINDOW && idChild == CHILDID_SELF && hwnd) {
+        if (event == EVENT_OBJECT_DESTROY) {
+            g_adjustStates.erase(hwnd);
+        } else {
+            CheckAndClampWindow(hwnd);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker Thread with Message Loop
+// ---------------------------------------------------------------------------
+
+static DWORD WINAPI WorkerThread(LPVOID param) {
+    constexpr std::pair<DWORD, DWORD> kEventRanges[] = {
+        {EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND},
+        {EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND},
+        {EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW},
+        {EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE},
+        {EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY},
+    };
+
+    for (const auto& [first, last] : kEventRanges) {
+        HWINEVENTHOOK hook = SetWinEventHook(
+            first,
+            last,
+            nullptr,
+            WinEventProc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        );
+        if (hook) {
+            g_winEventHooks.push_back(hook);
+        } else {
+            Wh_Log(L"SetWinEventHook failed: %u", GetLastError());
+        }
+    }
+
+    EnumWindows(EnumWindowsProc, 0);
+
+    // Signal ready to WhTool_ModInit
+    SetEvent((HANDLE)param);
+
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+        if (!msg.hwnd && msg.message == kReloadSettingsMsg) {
+            LoadSettings();
+            EnumWindows(EnumWindowsProc, 0);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    for (HWINEVENTHOOK hook : g_winEventHooks) {
+        UnhookWinEvent(hook);
+    }
+    g_winEventHooks.clear();
+    g_adjustStates.clear();
+
+    return 0;
+}
