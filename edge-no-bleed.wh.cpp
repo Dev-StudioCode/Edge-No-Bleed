@@ -39,3 +39,68 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 * **Classic Maximized Windows Fix:** That mod is exclusively designed for the legacy Classic 3D Theme on Windows 10/11 using region clipping (`SetWindowRgn`). `Edge No Bleed` targets standard modern DWM themes and dark-mode setups.
 */
 // ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- clampBottom: true
+  $name: Clamp Bottom Edge
+  $description: Extends maximized window frames flush against the bottom monitor boundary.
+- clampSides: true
+  $name: Clamp Side Edges
+  $description: Extends maximized window frames flush against left and right monitor boundaries.
+- clampTop: false
+  $name: Clamp Top Edge
+  $description: Extends maximized window frames flush against the top monitor boundary if an appbar or top taskbar leaves a gap.
+- maxGapCompensationPx: 2
+  $name: Maximum Gap Compensation
+  $description: Maximum gap in pixels to compensate for fractional DPI rounding (1 to 8, default 2).
+- preserveAutoHideTaskbar: true
+  $name: Preserve Auto-Hide Taskbar Strip
+  $description: Preserves the 1px edge strip when an auto-hide taskbar is docked at that edge.
+*/
+// ==/WindhawkModSettings==
+
+#include <windhawk_utils.h>
+#include <windows.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <unordered_map>
+#include <vector>
+
+#ifndef ABM_GETAUTOHIDEBAREX
+#define ABM_GETAUTOHIDEBAREX 0x0000000b
+#endif
+
+// ---------------------------------------------------------------------------
+// Settings and State
+// ---------------------------------------------------------------------------
+
+struct Settings {
+    bool clampBottom = true;
+    bool clampSides = true;
+    bool clampTop = false;
+    int maxGapCompensationPx = 2;
+    bool preserveAutoHideTaskbar = true;
+} g_settings;
+
+struct WindowAdjustState {
+    DWORD lastAdjustTick = 0;
+    int adjustCount = 0;
+};
+
+static std::unordered_map<HWND, WindowAdjustState> g_adjustStates;
+static std::vector<HWINEVENTHOOK> g_winEventHooks;
+static HANDLE g_workerThread = nullptr;
+static DWORD g_workerThreadId = 0;
+constexpr UINT kReloadSettingsMsg = WM_APP + 1;
+
+static void LoadSettings() {
+    g_settings.clampBottom = Wh_GetIntSetting(L"clampBottom") != 0;
+    g_settings.clampSides = Wh_GetIntSetting(L"clampSides") != 0;
+    g_settings.clampTop = Wh_GetIntSetting(L"clampTop") != 0;
+    int maxGap = Wh_GetIntSetting(L"maxGapCompensationPx");
+    g_settings.maxGapCompensationPx = std::clamp(maxGap, 1, 8);
+    g_settings.preserveAutoHideTaskbar = Wh_GetIntSetting(L"preserveAutoHideTaskbar") != 0;
+}
