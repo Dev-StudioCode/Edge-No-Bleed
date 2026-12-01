@@ -69,10 +69,6 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 #include <unordered_map>
 #include <vector>
 
-#ifndef ABM_GETAUTOHIDEBAREX
-#define ABM_GETAUTOHIDEBAREX 0x0000000b
-#endif
-
 // ---------------------------------------------------------------------------
 // Settings and State
 // ---------------------------------------------------------------------------
@@ -103,4 +99,76 @@ static void LoadSettings() {
     int maxGap = Wh_GetIntSetting(L"maxGapCompensationPx");
     g_settings.maxGapCompensationPx = std::clamp(maxGap, 1, 8);
     g_settings.preserveAutoHideTaskbar = Wh_GetIntSetting(L"preserveAutoHideTaskbar") != 0;
+}
+
+// ---------------------------------------------------------------------------
+// Window Geometry Inspection & Clamping
+// ---------------------------------------------------------------------------
+
+static void CheckAndClampWindow(HWND hwnd) {
+    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!hMon) {
+        return;
+    }
+
+    MONITORINFO mi = {sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        return;
+    }
+
+    RECT rcFrame = {0};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rcFrame, sizeof(rcFrame)))) {
+        return;
+    }
+
+    int adjustBottom = 0;
+    int adjustRight = 0;
+    int adjustLeft = 0;
+    int adjustTop = 0;
+
+    if (g_settings.clampBottom) {
+        int gapBottom = mi.rcWork.bottom - rcFrame.bottom;
+        if (gapBottom > 0 && gapBottom <= g_settings.maxGapCompensationPx) {
+            adjustBottom = gapBottom;
+        }
+    }
+
+    if (g_settings.clampSides) {
+        int gapLeft = rcFrame.left - mi.rcWork.left;
+        if (gapLeft > 0 && gapLeft <= g_settings.maxGapCompensationPx) {
+            adjustLeft = gapLeft;
+        }
+
+        int gapRight = mi.rcWork.right - rcFrame.right;
+        if (gapRight > 0 && gapRight <= g_settings.maxGapCompensationPx) {
+            adjustRight = gapRight;
+        }
+    }
+
+    if (g_settings.clampTop) {
+        int gapTop = rcFrame.top - mi.rcWork.top;
+        if (gapTop > 0 && gapTop <= g_settings.maxGapCompensationPx) {
+            adjustTop = gapTop;
+        }
+    }
+
+    if (adjustBottom > 0 || adjustRight > 0 || adjustLeft > 0 || adjustTop > 0) {
+        RECT rcWindow = {0};
+        if (!GetWindowRect(hwnd, &rcWindow)) {
+            return;
+        }
+
+        int newLeft = rcWindow.left - adjustLeft;
+        int newTop = rcWindow.top - adjustTop;
+        int newWidth = (rcWindow.right - rcWindow.left) + adjustLeft + adjustRight;
+        int newHeight = (rcWindow.bottom - rcWindow.top) + adjustTop + adjustBottom;
+
+        SetWindowPos(hwnd, nullptr, newLeft, newTop, newWidth, newHeight,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
+    CheckAndClampWindow(hwnd);
+    return TRUE;
 }
