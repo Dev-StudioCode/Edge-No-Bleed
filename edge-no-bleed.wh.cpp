@@ -69,6 +69,7 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -401,6 +402,108 @@ static bool IsShellOrDesktopWindow(HWND hwnd) {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Bottom Client-Gap Detection & Color Sampling (Auto-Hide Chromium Fix)
+// ---------------------------------------------------------------------------
+
+static bool IsEdgeSealWindowClass(HWND hwnd) {
+    WCHAR className[64];
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) > 0) {
+        return wcscmp(className, L"EdgeNoBleedSealBar") == 0;
+    }
+    return false;
+}
+
+static bool IsEligibleMaximizedWindow(HWND hwnd, HMONITOR targetMon) {
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsZoomed(hwnd)) {
+        return false;
+    }
+    if (IsShellOrDesktopWindow(hwnd) || IsTaskbarWindow(hwnd) || IsEdgeSealWindowClass(hwnd)) {
+        return false;
+    }
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_THICKFRAME) == 0 || (style & WS_MAXIMIZEBOX) == 0) {
+        return false;
+    }
+    if (IsDpiUnawareWindow(hwnd)) {
+        return false;
+    }
+    return MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == targetMon;
+}
+
+static bool GetMaximizedBottomClientGap(HWND hwnd, const RECT& rcMon, int* outClientBottom) {
+    RECT rcFrame = {};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rcFrame, sizeof(rcFrame)))) {
+        return false;
+    }
+    // Only apply to windows snapped/maximized to the full monitor height, not F11 fullscreen.
+    if (std::abs(rcFrame.bottom - rcMon.bottom) > 2 || rcFrame.top > rcMon.top + 2) {
+        return false;
+    }
+
+    RECT rcClient = {};
+    POINT ptOrigin = {0, 0};
+    if (!GetClientRect(hwnd, &rcClient) || !ClientToScreen(hwnd, &ptOrigin)) {
+        return false;
+    }
+
+    int clientBottom = ptOrigin.y + rcClient.bottom;
+    int gap = rcMon.bottom - clientBottom;
+    if (gap >= 1 && gap <= 4) {
+        *outClientBottom = clientBottom;
+        return true;
+    }
+    return false;
+}
+
+static COLORREF SampleWindowBottomEdgeColor(const RECT& rcMon, int sampleY) {
+    int width = rcMon.right - rcMon.left;
+    if (width <= 0) {
+        return RGB(0, 0, 0);
+    }
+
+    HDC hdcScreen = GetDC(nullptr);
+    if (!hdcScreen) {
+        return RGB(0, 0, 0);
+    }
+
+    constexpr int kSamples = 9;
+    COLORREF samples[kSamples] = {};
+    int counts[kSamples] = {};
+    int validCount = 0;
+
+    for (int i = 0; i < kSamples; i++) {
+        int x = rcMon.left + ((width * (i + 1)) / (kSamples + 1));
+        COLORREF c = GetPixel(hdcScreen, x, sampleY);
+        if (c != CLR_INVALID) {
+            samples[validCount++] = c;
+        }
+    }
+    ReleaseDC(nullptr, hdcScreen);
+
+    if (validCount == 0) {
+        return RGB(0, 0, 0);
+    }
+
+    int bestIdx = 0;
+    int bestCount = 0;
+    for (int i = 0; i < validCount; i++) {
+        int freq = 0;
+        for (int j = 0; j < validCount; j++) {
+            if (samples[i] == samples[j]) {
+                freq++;
+            }
+        }
+        counts[i] = freq;
+        if (counts[i] > bestCount) {
+            bestCount = counts[i];
+            bestIdx = i;
+        }
+    }
+
+    return samples[bestIdx];
+}
+
 static void CheckAndClampWindow(HWND hwnd) {
     // Only inspect top-level windows
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) {
@@ -420,7 +523,7 @@ static void CheckAndClampWindow(HWND hwnd) {
         return;
     }
 
-    if (IsShellOrDesktopWindow(hwnd)) {
+    if (IsShellOrDesktopWindow(hwnd) || IsEdgeSealWindowClass(hwnd)) {
         return;
     }
 
