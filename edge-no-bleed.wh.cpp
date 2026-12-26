@@ -55,8 +55,11 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
   $name: Maximum Gap Compensation
   $description: Maximum gap in pixels to compensate for fractional DPI rounding (1 to 8, default 2).
 - preserveAutoHideTaskbar: true
-  $name: Preserve Auto-Hide Taskbar Strip
-  $description: Preserves the 1px edge strip when an auto-hide taskbar is docked at that edge.
+  $name: 'Preserve Auto-Hide Taskbar Strip'
+  $description: 'Preserves the 1px edge strip when an auto-hide taskbar is docked at that edge.'
+- sealHiddenAutoHideTaskbarEdge: false
+  $name: 'Seal Hidden Auto-Hide Taskbar Edge'
+  $description: 'Hides a collapsed auto-hide taskbar peek strip and seals the 1-4px bottom client gap under maximized windows, restoring automatically when the cursor approaches that edge.'
 */
 // ==/WindhawkModSettings==
 
@@ -96,6 +99,7 @@ struct Settings {
     bool clampTop = false;
     int maxGapCompensationPx = 2;
     bool preserveAutoHideTaskbar = true;
+    bool sealHiddenAutoHideTaskbarEdge = false;
 } g_settings;
 
 struct WindowAdjustState {
@@ -115,9 +119,16 @@ struct TuckedTaskbarState {
 static std::unordered_map<HWND, WindowAdjustState> g_adjustStates;
 static std::unordered_map<HWND, TuckedTaskbarState> g_tuckedTaskbars;
 static std::vector<HWINEVENTHOOK> g_winEventHooks;
+static HHOOK g_mouseHook = nullptr;
 static HANDLE g_workerThread = nullptr;
 static DWORD g_workerThreadId = 0;
+static UINT_PTR g_retuckTimerId = 0;
 constexpr UINT kReloadSettingsMsg = WM_APP + 1;
+constexpr UINT kWakeTaskbarMsg = WM_APP + 2;
+constexpr UINT_PTR kRetuckTimerIdent = 0x454E4201;
+constexpr int kMaxTaskbarPeekPx = 6;
+constexpr int kMouseWakeMarginPx = 4;
+constexpr DWORD kTaskbarWakeCooldownMs = 1000;
 
 static void LoadSettings() {
     g_settings.clampBottom = Wh_GetIntSetting(L"clampBottom") != 0;
@@ -126,6 +137,8 @@ static void LoadSettings() {
     int maxGap = Wh_GetIntSetting(L"maxGapCompensationPx");
     g_settings.maxGapCompensationPx = std::clamp(maxGap, 1, 8);
     g_settings.preserveAutoHideTaskbar = Wh_GetIntSetting(L"preserveAutoHideTaskbar") != 0;
+    g_settings.sealHiddenAutoHideTaskbarEdge =
+        Wh_GetIntSetting(L"sealHiddenAutoHideTaskbarEdge") != 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +183,6 @@ static bool IsTaskbarWindow(HWND hwnd) {
 }
 
 static bool IsCursorNearMonitorEdge(const RECT& rcMon, UINT edge, POINT pt) {
-    constexpr int kMouseWakeMarginPx = 4;
     switch (edge) {
         case ABE_BOTTOM:
             return pt.x >= rcMon.left && pt.x < rcMon.right &&
@@ -190,7 +202,6 @@ static bool IsCursorNearMonitorEdge(const RECT& rcMon, UINT edge, POINT pt) {
 }
 
 static bool DetectParkedAutoHideEdge(const RECT& rcTray, const RECT& rcMon, UINT* outEdge) {
-    constexpr int kMaxTaskbarPeekPx = 6;
     if (rcTray.bottom > rcMon.bottom && rcTray.top < rcMon.bottom &&
         rcTray.top >= rcMon.bottom - kMaxTaskbarPeekPx) {
         *outEdge = ABE_BOTTOM;
@@ -236,6 +247,126 @@ static void RestoreAllTuckedTaskbars() {
         RestoreTaskbar(hTray, st);
     }
     g_tuckedTaskbars.clear();
+}
+
+static void EnsureRetuckTimer(bool needed) {
+    if (needed && g_retuckTimerId == 0) {
+        g_retuckTimerId = SetTimer(nullptr, kRetuckTimerIdent, 250, nullptr);
+    } else if (!needed && g_retuckTimerId != 0) {
+        KillTimer(nullptr, g_retuckTimerId);
+        g_retuckTimerId = 0;
+    }
+}
+
+static void CheckAndSealTaskbar(HWND hTray) {
+    if (!g_settings.sealHiddenAutoHideTaskbarEdge || !IsWindow(hTray) ||
+        !IsWindowVisible(hTray)) {
+        return;
+    }
+
+    RECT rcTray = {};
+    if (!GetWindowRect(hTray, &rcTray)) {
+        return;
+    }
+
+    HMONITOR hMon = MonitorFromWindow(hTray, MONITOR_DEFAULTTONEAREST);
+    if (!hMon) {
+        return;
+    }
+
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(MONITORINFO);
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        return;
+    }
+
+    auto& st = g_tuckedTaskbars[hTray];
+    DWORD now = GetTickCount();
+
+    UINT edge = ABE_BOTTOM;
+    if (!DetectParkedAutoHideEdge(rcTray, mi.rcMonitor, &edge)) {
+        if (!IsOffscreenOnMonitor(rcTray, mi.rcMonitor)) {
+            st.isTucked = false;
+        }
+        st.monitorRect = mi.rcMonitor;
+        return;
+    }
+
+    if (now - st.lastWakeTick < kTaskbarWakeCooldownMs) {
+        return;
+    }
+
+    POINT pt = {};
+    if (GetCursorPos(&pt) && IsCursorNearMonitorEdge(mi.rcMonitor, edge, pt)) {
+        return;
+    }
+
+    if (now - st.lastTuckTick < 150) {
+        return;
+    }
+
+    int width = rcTray.right - rcTray.left;
+    int height = rcTray.bottom - rcTray.top;
+    int targetX = rcTray.left;
+    int targetY = rcTray.top;
+
+    switch (edge) {
+        case ABE_BOTTOM:
+            targetY = mi.rcMonitor.bottom;
+            break;
+        case ABE_TOP:
+            targetY = mi.rcMonitor.top - height;
+            break;
+        case ABE_LEFT:
+            targetX = mi.rcMonitor.left - width;
+            break;
+        case ABE_RIGHT:
+            targetX = mi.rcMonitor.right;
+            break;
+    }
+
+    st.originalRect = rcTray;
+    st.monitorRect = mi.rcMonitor;
+    st.edge = edge;
+    st.lastTuckTick = now;
+
+    if (SetWindowPos(hTray, nullptr, targetX, targetY, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING)) {
+        st.isTucked = true;
+    }
+}
+
+static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && wParam == WM_MOUSEMOVE && g_settings.sealHiddenAutoHideTaskbarEdge) {
+        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        for (const auto& [hTray, st] : g_tuckedTaskbars) {
+            if (st.isTucked && IsCursorNearMonitorEdge(st.monitorRect, st.edge, ms->pt)) {
+                PostThreadMessageW(g_workerThreadId, kWakeTaskbarMsg,
+                                   reinterpret_cast<WPARAM>(hTray), 0);
+                break;
+            }
+        }
+    }
+    return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+}
+
+static void SyncTaskbarSealingHook() {
+    if (g_settings.sealHiddenAutoHideTaskbarEdge) {
+        if (!g_mouseHook) {
+            g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc,
+                                            GetModuleHandleW(nullptr), 0);
+            if (!g_mouseHook) {
+                Wh_Log(L"SetWindowsHookExW(WH_MOUSE_LL) failed: %u", GetLastError());
+            }
+        }
+    } else {
+        if (g_mouseHook) {
+            UnhookWindowsHookEx(g_mouseHook);
+            g_mouseHook = nullptr;
+        }
+        EnsureRetuckTimer(false);
+        RestoreAllTuckedTaskbars();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,7 +472,7 @@ static void CheckAndClampWindow(HWND hwnd) {
     if (g_settings.clampBottom) {
         int gapBottom = mi.rcWork.bottom - rcFrame.bottom;
         if (gapBottom > 0 && gapBottom <= g_settings.maxGapCompensationPx) {
-            bool skipBottom = g_settings.preserveAutoHideTaskbar && HasAutoHideTaskbarOnEdge(hMon, ABE_BOTTOM);
+            bool skipBottom = g_settings.preserveAutoHideTaskbar && !g_settings.sealHiddenAutoHideTaskbarEdge && HasAutoHideTaskbarOnEdge(hMon, ABE_BOTTOM);
             if (!skipBottom) {
                 adjustBottom = gapBottom;
             }
@@ -352,7 +483,7 @@ static void CheckAndClampWindow(HWND hwnd) {
     if (g_settings.clampSides) {
         int gapLeft = rcFrame.left - mi.rcWork.left;
         if (gapLeft > 0 && gapLeft <= g_settings.maxGapCompensationPx) {
-            bool skipLeft = g_settings.preserveAutoHideTaskbar && HasAutoHideTaskbarOnEdge(hMon, ABE_LEFT);
+            bool skipLeft = g_settings.preserveAutoHideTaskbar && !g_settings.sealHiddenAutoHideTaskbarEdge && HasAutoHideTaskbarOnEdge(hMon, ABE_LEFT);
             if (!skipLeft) {
                 adjustLeft = gapLeft;
             }
@@ -360,7 +491,7 @@ static void CheckAndClampWindow(HWND hwnd) {
 
         int gapRight = mi.rcWork.right - rcFrame.right;
         if (gapRight > 0 && gapRight <= g_settings.maxGapCompensationPx) {
-            bool skipRight = g_settings.preserveAutoHideTaskbar && HasAutoHideTaskbarOnEdge(hMon, ABE_RIGHT);
+            bool skipRight = g_settings.preserveAutoHideTaskbar && !g_settings.sealHiddenAutoHideTaskbarEdge && HasAutoHideTaskbarOnEdge(hMon, ABE_RIGHT);
             if (!skipRight) {
                 adjustRight = gapRight;
             }
@@ -371,7 +502,7 @@ static void CheckAndClampWindow(HWND hwnd) {
     if (g_settings.clampTop) {
         int gapTop = rcFrame.top - mi.rcWork.top;
         if (gapTop > 0 && gapTop <= g_settings.maxGapCompensationPx) {
-            bool skipTop = g_settings.preserveAutoHideTaskbar && HasAutoHideTaskbarOnEdge(hMon, ABE_TOP);
+            bool skipTop = g_settings.preserveAutoHideTaskbar && !g_settings.sealHiddenAutoHideTaskbarEdge && HasAutoHideTaskbarOnEdge(hMon, ABE_TOP);
             if (!skipTop) {
                 adjustTop = gapTop;
             }
@@ -398,7 +529,11 @@ static void CheckAndClampWindow(HWND hwnd) {
 }
 
 static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
-    CheckAndClampWindow(hwnd);
+    if (IsTaskbarWindow(hwnd)) {
+        CheckAndSealTaskbar(hwnd);
+    } else {
+        CheckAndClampWindow(hwnd);
+    }
     return TRUE;
 }
 
@@ -414,6 +549,9 @@ static void CALLBACK WinEventProc(
     if (idObject == OBJID_WINDOW && idChild == CHILDID_SELF && hwnd) {
         if (event == EVENT_OBJECT_DESTROY) {
             g_adjustStates.erase(hwnd);
+            g_tuckedTaskbars.erase(hwnd);
+        } else if (IsTaskbarWindow(hwnd)) {
+            CheckAndSealTaskbar(hwnd);
         } else {
             CheckAndClampWindow(hwnd);
         }
@@ -450,6 +588,7 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
         }
     }
 
+    SyncTaskbarSealingHook();
     EnumWindows(EnumWindowsProc, 0);
 
     // Signal ready to WhTool_ModInit
@@ -459,12 +598,59 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
     while (GetMessage(&msg, nullptr, 0, 0) > 0) {
         if (!msg.hwnd && msg.message == kReloadSettingsMsg) {
             LoadSettings();
+            SyncTaskbarSealingHook();
             EnumWindows(EnumWindowsProc, 0);
+            continue;
+        }
+        if (!msg.hwnd && msg.message == kWakeTaskbarMsg) {
+            HWND hTray = reinterpret_cast<HWND>(msg.wParam);
+            auto it = g_tuckedTaskbars.find(hTray);
+            if (it != g_tuckedTaskbars.end() && it->second.isTucked) {
+                RestoreTaskbar(hTray, it->second);
+                EnsureRetuckTimer(true);
+            }
+            continue;
+        }
+        if (!msg.hwnd && msg.message == WM_TIMER && msg.wParam == g_retuckTimerId) {
+            if (!g_settings.sealHiddenAutoHideTaskbarEdge) {
+                EnsureRetuckTimer(false);
+                continue;
+            }
+            DWORD now = GetTickCount();
+            bool anyPending = false;
+            for (auto& [hTray, st] : g_tuckedTaskbars) {
+                if (!st.isTucked && IsWindow(hTray)) {
+                    if (now - st.lastWakeTick < kTaskbarWakeCooldownMs) {
+                        anyPending = true;
+                        continue;
+                    }
+                    CheckAndSealTaskbar(hTray);
+                    if (!st.isTucked) {
+                        RECT rcTray = {};
+                        if (GetWindowRect(hTray, &rcTray)) {
+                            UINT dummyEdge = 0;
+                            if (DetectParkedAutoHideEdge(rcTray, st.monitorRect, &dummyEdge)) {
+                                anyPending = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!anyPending) {
+                EnsureRetuckTimer(false);
+            }
             continue;
         }
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
+
+    EnsureRetuckTimer(false);
+    if (g_mouseHook) {
+        UnhookWindowsHookEx(g_mouseHook);
+        g_mouseHook = nullptr;
+    }
+    RestoreAllTuckedTaskbars();
 
     for (HWINEVENTHOOK hook : g_winEventHooks) {
         UnhookWinEvent(hook);
