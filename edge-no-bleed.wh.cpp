@@ -6,7 +6,7 @@
 // @author          Dev-StudioCode
 // @github          https://github.com/Dev-StudioCode
 // @include         windhawk.exe
-// @compilerOptions -ldwmapi
+// @compilerOptions -ldwmapi -lshell32 -ladvapi32
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -67,10 +67,23 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 
 #include <algorithm>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifndef ABM_GETAUTOHIDEBAREX
 #define ABM_GETAUTOHIDEBAREX 0x0000000b
+#endif
+
+#ifndef SWP_NOSENDCHANGING
+#define SWP_NOSENDCHANGING 0x0400
+#endif
+
+#ifndef WINEVENT_OUTOFCONTEXT
+#define WINEVENT_OUTOFCONTEXT 0x0000
+#endif
+
+#ifndef WINEVENT_SKIPOWNPROCESS
+#define WINEVENT_SKIPOWNPROCESS 0x0002
 #endif
 
 // ---------------------------------------------------------------------------
@@ -90,7 +103,17 @@ struct WindowAdjustState {
     int adjustCount = 0;
 };
 
+struct TuckedTaskbarState {
+    RECT originalRect = {};
+    RECT monitorRect = {};
+    UINT edge = ABE_BOTTOM;
+    bool isTucked = false;
+    DWORD lastWakeTick = 0;
+    DWORD lastTuckTick = 0;
+};
+
 static std::unordered_map<HWND, WindowAdjustState> g_adjustStates;
+static std::unordered_map<HWND, TuckedTaskbarState> g_tuckedTaskbars;
 static std::vector<HWINEVENTHOOK> g_winEventHooks;
 static HANDLE g_workerThread = nullptr;
 static DWORD g_workerThreadId = 0;
@@ -135,6 +158,84 @@ static bool IsDpiUnawareWindow(HWND hwnd) {
     // DPI_AWARENESS_UNAWARE == 0. Cross-DPI SetWindowPos on GDI-scaled unaware apps
     // (such as fixed-canvas audio mixers) can stretch them vertically.
     return pGetAwarenessFromDpiAwarenessContext(ctx) == 0;
+}
+
+static bool IsTaskbarWindow(HWND hwnd) {
+    WCHAR className[64];
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) > 0) {
+        return wcscmp(className, L"Shell_TrayWnd") == 0 ||
+               wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+    }
+    return false;
+}
+
+static bool IsCursorNearMonitorEdge(const RECT& rcMon, UINT edge, POINT pt) {
+    constexpr int kMouseWakeMarginPx = 4;
+    switch (edge) {
+        case ABE_BOTTOM:
+            return pt.x >= rcMon.left && pt.x < rcMon.right &&
+                   pt.y >= rcMon.bottom - kMouseWakeMarginPx && pt.y <= rcMon.bottom;
+        case ABE_TOP:
+            return pt.x >= rcMon.left && pt.x < rcMon.right &&
+                   pt.y >= rcMon.top && pt.y <= rcMon.top + kMouseWakeMarginPx;
+        case ABE_LEFT:
+            return pt.y >= rcMon.top && pt.y < rcMon.bottom &&
+                   pt.x >= rcMon.left && pt.x <= rcMon.left + kMouseWakeMarginPx;
+        case ABE_RIGHT:
+            return pt.y >= rcMon.top && pt.y < rcMon.bottom &&
+                   pt.x >= rcMon.right - kMouseWakeMarginPx && pt.x <= rcMon.right;
+        default:
+            return false;
+    }
+}
+
+static bool DetectParkedAutoHideEdge(const RECT& rcTray, const RECT& rcMon, UINT* outEdge) {
+    constexpr int kMaxTaskbarPeekPx = 6;
+    if (rcTray.bottom > rcMon.bottom && rcTray.top < rcMon.bottom &&
+        rcTray.top >= rcMon.bottom - kMaxTaskbarPeekPx) {
+        *outEdge = ABE_BOTTOM;
+        return true;
+    }
+    if (rcTray.top < rcMon.top && rcTray.bottom > rcMon.top &&
+        rcTray.bottom <= rcMon.top + kMaxTaskbarPeekPx) {
+        *outEdge = ABE_TOP;
+        return true;
+    }
+    if (rcTray.left < rcMon.left && rcTray.right > rcMon.left &&
+        rcTray.right <= rcMon.left + kMaxTaskbarPeekPx) {
+        *outEdge = ABE_LEFT;
+        return true;
+    }
+    if (rcTray.right > rcMon.right && rcTray.left < rcMon.right &&
+        rcTray.left >= rcMon.right - kMaxTaskbarPeekPx) {
+        *outEdge = ABE_RIGHT;
+        return true;
+    }
+    return false;
+}
+
+static bool IsOffscreenOnMonitor(const RECT& rcTray, const RECT& rcMon) {
+    return rcTray.top >= rcMon.bottom || rcTray.bottom <= rcMon.top ||
+           rcTray.right <= rcMon.left || rcTray.left >= rcMon.right;
+}
+
+static void RestoreTaskbar(HWND hTray, TuckedTaskbarState& st) {
+    if (!st.isTucked || !IsWindow(hTray)) {
+        st.isTucked = false;
+        return;
+    }
+
+    SetWindowPos(hTray, nullptr, st.originalRect.left, st.originalRect.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    st.isTucked = false;
+    st.lastWakeTick = GetTickCount();
+}
+
+static void RestoreAllTuckedTaskbars() {
+    for (auto& [hTray, st] : g_tuckedTaskbars) {
+        RestoreTaskbar(hTray, st);
+    }
+    g_tuckedTaskbars.clear();
 }
 
 // ---------------------------------------------------------------------------
