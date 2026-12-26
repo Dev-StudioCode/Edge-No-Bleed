@@ -60,6 +60,9 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 - sealHiddenAutoHideTaskbarEdge: false
   $name: 'Seal Hidden Auto-Hide Taskbar Edge'
   $description: 'Hides a collapsed auto-hide taskbar peek strip and seals the 1-4px bottom client gap under maximized windows, restoring automatically when the cursor approaches that edge.'
+- disableDwmMpoOverlays: false
+  $name: 'Disable Hardware Overlays for Video Edge Bleed'
+  $description: 'Sets DWM OverlayTestMode=5 in HKLM to eliminate 1px video and YouTube thumbnail hover bleed at fractional scaling. Prompts for admin once when toggled and requires a sign-out or restart.'
 */
 // ==/WindhawkModSettings==
 
@@ -101,6 +104,7 @@ struct Settings {
     int maxGapCompensationPx = 2;
     bool preserveAutoHideTaskbar = true;
     bool sealHiddenAutoHideTaskbarEdge = false;
+    bool disableDwmMpoOverlays = false;
 } g_settings;
 
 struct WindowAdjustState {
@@ -140,6 +144,116 @@ static void LoadSettings() {
     g_settings.preserveAutoHideTaskbar = Wh_GetIntSetting(L"preserveAutoHideTaskbar") != 0;
     g_settings.sealHiddenAutoHideTaskbarEdge =
         Wh_GetIntSetting(L"sealHiddenAutoHideTaskbarEdge") != 0;
+    g_settings.disableDwmMpoOverlays =
+        Wh_GetIntSetting(L"disableDwmMpoOverlays") != 0;
+}
+
+// ---------------------------------------------------------------------------
+// DWM MPO Overlay Toggle (Opt-In for Video / Thumbnail Edge Bleed)
+// ---------------------------------------------------------------------------
+
+static bool ReadDwmOverlayTestMode(DWORD* outVal) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\Dwm", 0,
+                      KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    DWORD type = 0;
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    LONG res = RegQueryValueExW(hKey, L"OverlayTestMode", nullptr, &type,
+                                reinterpret_cast<LPBYTE>(&data), &size);
+    RegCloseKey(hKey);
+
+    if (res == ERROR_SUCCESS && type == REG_DWORD) {
+        *outVal = data;
+        return true;
+    }
+    return false;
+}
+
+static bool RunElevatedRegCommand(LPCWSTR args) {
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = L"reg.exe";
+    sei.lpParameters = args;
+    sei.nShow = SW_HIDE;
+
+    if (!ShellExecuteExW(&sei)) {
+        Wh_Log(L"Elevated reg.exe launch cancelled or failed: %u", GetLastError());
+        return false;
+    }
+
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 10000);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(sei.hProcess, &exitCode);
+        CloseHandle(sei.hProcess);
+        return exitCode == 0;
+    }
+    return true;
+}
+
+static bool WriteOverlayTestMode(bool enable) {
+    HKEY hKey = nullptr;
+    LONG openRes = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\Dwm",
+                                 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &hKey);
+    if (openRes == ERROR_SUCCESS) {
+        LONG res = ERROR_SUCCESS;
+        if (enable) {
+            DWORD val = 5;
+            res = RegSetValueExW(hKey, L"OverlayTestMode", 0, REG_DWORD,
+                                 reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        } else {
+            res = RegDeleteValueW(hKey, L"OverlayTestMode");
+            if (res == ERROR_FILE_NOT_FOUND) {
+                res = ERROR_SUCCESS;
+            }
+        }
+        RegCloseKey(hKey);
+        return res == ERROR_SUCCESS;
+    }
+
+    if (openRes == ERROR_ACCESS_DENIED) {
+        LPCWSTR args = enable
+                           ? L"add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" /v OverlayTestMode /t REG_DWORD /d 5 /f"
+                           : L"delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" /v OverlayTestMode /f";
+        return RunElevatedRegCommand(args);
+    }
+
+    return false;
+}
+
+static void SyncMpoSetting(bool isSettingsChange) {
+    int appliedByMod = Wh_GetIntValue(L"mpoOverlayDisabledByMod", 0);
+    DWORD currentVal = 0;
+    bool hasVal = ReadDwmOverlayTestMode(&currentVal);
+
+    if (g_settings.disableDwmMpoOverlays) {
+        if (hasVal && currentVal == 5) {
+            return;
+        }
+        int prompted = Wh_GetIntValue(L"mpoPromptedOn", 0);
+        if (!isSettingsChange && prompted != 0) {
+            return;
+        }
+        Wh_SetIntValue(L"mpoPromptedOn", 1);
+        if (WriteOverlayTestMode(true)) {
+            Wh_SetIntValue(L"mpoOverlayDisabledByMod", 1);
+            Wh_Log(L"Set OverlayTestMode=5; sign out or restart Windows for DWM to apply.");
+        }
+    } else {
+        Wh_SetIntValue(L"mpoPromptedOn", 0);
+        if (isSettingsChange && appliedByMod != 0 && hasVal && currentVal == 5) {
+            if (WriteOverlayTestMode(false)) {
+                Wh_SetIntValue(L"mpoOverlayDisabledByMod", 0);
+                Wh_Log(L"Removed OverlayTestMode; sign out or restart Windows for DWM to restore MPO.");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -951,6 +1065,7 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
         if (!msg.hwnd && msg.message == kReloadSettingsMsg) {
             LoadSettings();
             SyncTaskbarSealingHook();
+            SyncMpoSetting(true);
             EnumWindows(EnumWindowsProc, 0);
             RefreshAllBottomEdgeSeals();
             continue;
@@ -1033,6 +1148,7 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
 BOOL WhTool_ModInit() {
     Wh_Log(L"Initializing Edge No Bleed Tool Process");
     LoadSettings();
+    SyncMpoSetting(false);
 
     HANDLE readyEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!readyEvent) {
