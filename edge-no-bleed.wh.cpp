@@ -7,7 +7,7 @@
 // @github          https://github.com/Dev-StudioCode
 // @homepage        https://github.com/Dev-StudioCode/Edge-No-Bleed
 // @include         windhawk.exe
-// @compilerOptions -ldwmapi -lshell32 -ladvapi32
+// @compilerOptions -ldwmapi -lgdi32 -lshell32 -ladvapi32
 // @license         MIT
 // ==/WindhawkMod==
 
