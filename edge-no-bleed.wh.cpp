@@ -231,12 +231,20 @@ static bool IsOffscreenOnMonitor(const RECT& rcTray, const RECT& rcMon) {
            rcTray.right <= rcMon.left || rcTray.left >= rcMon.right;
 }
 
+static void HideEdgeSealForMonitor(HMONITOR hMon);
+static void HideAllEdgeSeals();
+static void UpdateBottomEdgeSealForMonitor(HMONITOR hMon);
+
 static void RestoreTaskbar(HWND hTray, TuckedTaskbarState& st) {
     if (!st.isTucked || !IsWindow(hTray)) {
         st.isTucked = false;
         return;
     }
 
+    HMONITOR hMon = MonitorFromWindow(hTray, MONITOR_DEFAULTTONEAREST);
+    if (hMon) {
+        HideEdgeSealForMonitor(hMon);
+    }
     SetWindowPos(hTray, nullptr, st.originalRect.left, st.originalRect.top, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     st.isTucked = false;
@@ -335,13 +343,15 @@ static void CheckAndSealTaskbar(HWND hTray) {
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING)) {
         st.isTucked = true;
     }
+    UpdateBottomEdgeSealForMonitor(hMon);
 }
 
 static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && wParam == WM_MOUSEMOVE && g_settings.sealHiddenAutoHideTaskbarEdge) {
         const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
         for (const auto& [hTray, st] : g_tuckedTaskbars) {
-            if (st.isTucked && IsCursorNearMonitorEdge(st.monitorRect, st.edge, ms->pt)) {
+            if ((st.isTucked || st.edge == ABE_BOTTOM) &&
+                IsCursorNearMonitorEdge(st.monitorRect, st.edge, ms->pt)) {
                 PostThreadMessageW(g_workerThreadId, kWakeTaskbarMsg,
                                    reinterpret_cast<WPARAM>(hTray), 0);
                 break;
@@ -366,6 +376,7 @@ static void SyncTaskbarSealingHook() {
             g_mouseHook = nullptr;
         }
         EnsureRetuckTimer(false);
+        HideAllEdgeSeals();
         RestoreAllTuckedTaskbars();
     }
 }
@@ -502,6 +513,235 @@ static COLORREF SampleWindowBottomEdgeColor(const RECT& rcMon, int sampleY) {
     }
 
     return samples[bestIdx];
+}
+
+struct EdgeSealWindowState {
+    HWND hwndSeal = nullptr;
+    RECT lastBounds = {};
+    COLORREF lastColor = RGB(0, 0, 0);
+    bool visible = false;
+};
+
+static std::unordered_map<HMONITOR, EdgeSealWindowState> g_edgeSealWindows;
+static ATOM g_edgeSealClassAtom = 0;
+constexpr const WCHAR* kEdgeSealClassName = L"EdgeNoBleedSealBar";
+
+static LRESULT CALLBACK EdgeSealWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps = {};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        COLORREF color = static_cast<COLORREF>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        HBRUSH brush = CreateSolidBrush(color);
+        if (brush) {
+            FillRect(hdc, &ps.rcPaint, brush);
+            DeleteObject(brush);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_NCHITTEST) {
+        return HTTRANSPARENT;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static bool EnsureEdgeSealWindowClass() {
+    if (g_edgeSealClassAtom != 0) {
+        return true;
+    }
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = EdgeSealWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = kEdgeSealClassName;
+    g_edgeSealClassAtom = RegisterClassExW(&wc);
+    return g_edgeSealClassAtom != 0;
+}
+
+static HWND EnsureEdgeSealWindow(HMONITOR hMon) {
+    auto& state = g_edgeSealWindows[hMon];
+    if (state.hwndSeal && IsWindow(state.hwndSeal)) {
+        return state.hwndSeal;
+    }
+    if (!EnsureEdgeSealWindowClass()) {
+        return nullptr;
+    }
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kEdgeSealClassName,
+        L"",
+        WS_POPUP,
+        0, 0, 0, 0,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr
+    );
+    if (hwnd) {
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        state.hwndSeal = hwnd;
+        state.visible = false;
+    }
+    return hwnd;
+}
+
+static void HideEdgeSealForMonitor(HMONITOR hMon) {
+    auto it = g_edgeSealWindows.find(hMon);
+    if (it != g_edgeSealWindows.end() && it->second.visible && IsWindow(it->second.hwndSeal)) {
+        ShowWindow(it->second.hwndSeal, SW_HIDE);
+        it->second.visible = false;
+    }
+}
+
+static void HideAllEdgeSeals() {
+    for (auto& [hMon, state] : g_edgeSealWindows) {
+        if (state.visible && IsWindow(state.hwndSeal)) {
+            ShowWindow(state.hwndSeal, SW_HIDE);
+        }
+        state.visible = false;
+    }
+}
+
+static void DestroyAllEdgeSeals() {
+    for (auto& [hMon, state] : g_edgeSealWindows) {
+        if (state.hwndSeal && IsWindow(state.hwndSeal)) {
+            DestroyWindow(state.hwndSeal);
+        }
+    }
+    g_edgeSealWindows.clear();
+    if (g_edgeSealClassAtom != 0) {
+        UnregisterClassW(kEdgeSealClassName, GetModuleHandleW(nullptr));
+        g_edgeSealClassAtom = 0;
+    }
+}
+
+static HWND FindTopMaximizedWindowOnMonitor(HMONITOR hMon, const RECT& stripRect) {
+    for (HWND hwnd = GetTopWindow(nullptr); hwnd != nullptr; hwnd = GetWindow(hwnd, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+            continue;
+        }
+        if (IsEdgeSealWindowClass(hwnd) || IsTaskbarWindow(hwnd) || IsShellOrDesktopWindow(hwnd)) {
+            continue;
+        }
+        if (IsEligibleMaximizedWindow(hwnd, hMon)) {
+            return hwnd;
+        }
+        // If a non-maximized floating window covers the bottom strip, avoid sealing over it.
+        if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == hMon) {
+            RECT rcWin = {};
+            RECT rcDummy = {};
+            if (GetWindowRect(hwnd, &rcWin) && IntersectRect(&rcDummy, &rcWin, &stripRect)) {
+                return nullptr;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void UpdateBottomEdgeSealForMonitor(HMONITOR hMon) {
+    if (!g_settings.sealHiddenAutoHideTaskbarEdge) {
+        HideEdgeSealForMonitor(hMon);
+        return;
+    }
+
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(MONITORINFO);
+    if (!GetMonitorInfoW(hMon, &mi)) {
+        HideEdgeSealForMonitor(hMon);
+        return;
+    }
+
+    POINT pt = {};
+    if (GetCursorPos(&pt) && IsCursorNearMonitorEdge(mi.rcMonitor, ABE_BOTTOM, pt)) {
+        HideEdgeSealForMonitor(hMon);
+        return;
+    }
+
+    // Never show the seal strip if the taskbar on this monitor is currently open or waking.
+    DWORD now = GetTickCount();
+    for (const auto& [hTray, st] : g_tuckedTaskbars) {
+        if (!IsWindow(hTray)) {
+            continue;
+        }
+        if (MonitorFromWindow(hTray, MONITOR_DEFAULTTONEAREST) == hMon) {
+            if (!st.isTucked) {
+                RECT rcTray = {};
+                if (GetWindowRect(hTray, &rcTray) && !IsOffscreenOnMonitor(rcTray, mi.rcMonitor)) {
+                    UINT edge = 0;
+                    if (!DetectParkedAutoHideEdge(rcTray, mi.rcMonitor, &edge)) {
+                        HideEdgeSealForMonitor(hMon);
+                        return;
+                    }
+                }
+            }
+            if (now - st.lastWakeTick < kTaskbarWakeCooldownMs) {
+                HideEdgeSealForMonitor(hMon);
+                return;
+            }
+        }
+    }
+
+    RECT probeStrip = {mi.rcMonitor.left, mi.rcMonitor.bottom - 4, mi.rcMonitor.right, mi.rcMonitor.bottom};
+    HWND hMax = FindTopMaximizedWindowOnMonitor(hMon, probeStrip);
+    if (!hMax) {
+        HideEdgeSealForMonitor(hMon);
+        return;
+    }
+
+    int clientBottom = 0;
+    if (!GetMaximizedBottomClientGap(hMax, mi.rcMonitor, &clientBottom)) {
+        HideEdgeSealForMonitor(hMon);
+        return;
+    }
+
+    HWND hSeal = EnsureEdgeSealWindow(hMon);
+    if (!hSeal) {
+        return;
+    }
+
+    auto& state = g_edgeSealWindows[hMon];
+    RECT targetBounds = {mi.rcMonitor.left, clientBottom, mi.rcMonitor.right, mi.rcMonitor.bottom};
+    COLORREF edgeColor = SampleWindowBottomEdgeColor(mi.rcMonitor, clientBottom - 2);
+
+    bool boundsChanged = !EqualRect(&state.lastBounds, &targetBounds);
+    bool colorChanged = (state.lastColor != edgeColor);
+
+    if (colorChanged) {
+        SetWindowLongPtrW(hSeal, GWLP_USERDATA, static_cast<LONG_PTR>(edgeColor));
+        state.lastColor = edgeColor;
+    }
+
+    if (!state.visible || boundsChanged) {
+        SetWindowPos(
+            hSeal, HWND_TOPMOST,
+            targetBounds.left, targetBounds.top,
+            targetBounds.right - targetBounds.left,
+            targetBounds.bottom - targetBounds.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
+        state.lastBounds = targetBounds;
+        state.visible = true;
+    }
+
+    if (colorChanged || boundsChanged) {
+        InvalidateRect(hSeal, nullptr, TRUE);
+    }
+}
+
+static void RefreshAllBottomEdgeSeals() {
+    if (!g_settings.sealHiddenAutoHideTaskbarEdge) {
+        HideAllEdgeSeals();
+        return;
+    }
+    for (const auto& [hTray, st] : g_tuckedTaskbars) {
+        if (IsWindow(hTray)) {
+            HMONITOR hMon = MonitorFromWindow(hTray, MONITOR_DEFAULTTONEAREST);
+            if (hMon) {
+                UpdateBottomEdgeSealForMonitor(hMon);
+            }
+        }
+    }
 }
 
 static void CheckAndClampWindow(HWND hwnd) {
@@ -655,8 +895,16 @@ static void CALLBACK WinEventProc(
             g_tuckedTaskbars.erase(hwnd);
         } else if (IsTaskbarWindow(hwnd)) {
             CheckAndSealTaskbar(hwnd);
-        } else {
+        } else if (!IsEdgeSealWindowClass(hwnd)) {
             CheckAndClampWindow(hwnd);
+            if (g_settings.sealHiddenAutoHideTaskbarEdge &&
+                (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_SHOW ||
+                 event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_SYSTEM_MOVESIZEEND)) {
+                HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if (hMon) {
+                    UpdateBottomEdgeSealForMonitor(hMon);
+                }
+            }
         }
     }
 }
@@ -693,6 +941,7 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
 
     SyncTaskbarSealingHook();
     EnumWindows(EnumWindowsProc, 0);
+    RefreshAllBottomEdgeSeals();
 
     // Signal ready to WhTool_ModInit
     SetEvent((HANDLE)param);
@@ -703,13 +952,22 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
             LoadSettings();
             SyncTaskbarSealingHook();
             EnumWindows(EnumWindowsProc, 0);
+            RefreshAllBottomEdgeSeals();
             continue;
         }
         if (!msg.hwnd && msg.message == kWakeTaskbarMsg) {
             HWND hTray = reinterpret_cast<HWND>(msg.wParam);
+            HMONITOR hMon = IsWindow(hTray) ? MonitorFromWindow(hTray, MONITOR_DEFAULTTONEAREST) : nullptr;
+            if (hMon) {
+                HideEdgeSealForMonitor(hMon);
+            }
             auto it = g_tuckedTaskbars.find(hTray);
-            if (it != g_tuckedTaskbars.end() && it->second.isTucked) {
-                RestoreTaskbar(hTray, it->second);
+            if (it != g_tuckedTaskbars.end()) {
+                if (it->second.isTucked) {
+                    RestoreTaskbar(hTray, it->second);
+                } else {
+                    it->second.lastWakeTick = GetTickCount();
+                }
                 EnsureRetuckTimer(true);
             }
             continue;
@@ -728,6 +986,9 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
                         continue;
                     }
                     CheckAndSealTaskbar(hTray);
+                    if (HMONITOR hMon = MonitorFromWindow(hTray, MONITOR_DEFAULTTONEAREST)) {
+                        UpdateBottomEdgeSealForMonitor(hMon);
+                    }
                     if (!st.isTucked) {
                         RECT rcTray = {};
                         if (GetWindowRect(hTray, &rcTray)) {
@@ -753,6 +1014,7 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
         UnhookWindowsHookEx(g_mouseHook);
         g_mouseHook = nullptr;
     }
+    DestroyAllEdgeSeals();
     RestoreAllTuckedTaskbars();
 
     for (HWINEVENTHOOK hook : g_winEventHooks) {
