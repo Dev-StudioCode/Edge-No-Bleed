@@ -106,6 +106,38 @@ static void LoadSettings() {
 }
 
 // ---------------------------------------------------------------------------
+// DPI Awareness & Window Safety Helpers
+// ---------------------------------------------------------------------------
+
+static bool IsDpiUnawareWindow(HWND hwnd) {
+    using GetWindowDpiAwarenessContext_t = HANDLE(WINAPI*)(HWND);
+    using GetAwarenessFromDpiAwarenessContext_t = int(WINAPI*)(HANDLE);
+
+    static HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    static auto pGetWindowDpiAwarenessContext =
+        hUser32 ? reinterpret_cast<GetWindowDpiAwarenessContext_t>(
+                      GetProcAddress(hUser32, "GetWindowDpiAwarenessContext"))
+                : nullptr;
+    static auto pGetAwarenessFromDpiAwarenessContext =
+        hUser32 ? reinterpret_cast<GetAwarenessFromDpiAwarenessContext_t>(
+                      GetProcAddress(hUser32, "GetAwarenessFromDpiAwarenessContext"))
+                : nullptr;
+
+    if (!pGetWindowDpiAwarenessContext || !pGetAwarenessFromDpiAwarenessContext) {
+        return false;
+    }
+
+    HANDLE ctx = pGetWindowDpiAwarenessContext(hwnd);
+    if (!ctx) {
+        return false;
+    }
+
+    // DPI_AWARENESS_UNAWARE == 0. Cross-DPI SetWindowPos on GDI-scaled unaware apps
+    // (such as fixed-canvas audio mixers) can stretch them vertically.
+    return pGetAwarenessFromDpiAwarenessContext(ctx) == 0;
+}
+
+// ---------------------------------------------------------------------------
 // Window Geometry Inspection & Clamping
 // ---------------------------------------------------------------------------
 
@@ -157,6 +189,17 @@ static void CheckAndClampWindow(HWND hwnd) {
     }
 
     if (IsShellOrDesktopWindow(hwnd)) {
+        return;
+    }
+
+    // Protect fixed-size / custom-canvas windows without standard resize/maximize styles.
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_THICKFRAME) == 0 || (style & WS_MAXIMIZEBOX) == 0) {
+        return;
+    }
+
+    // Skip DPI-unaware windows so cross-DPI SetWindowPos never stretches GDI-scaled UIs.
+    if (IsDpiUnawareWindow(hwnd)) {
         return;
     }
 
