@@ -417,6 +417,17 @@ void WhTool_ModUninit() {
     }
 }
 
+static bool IsWindhawkHostProcess() {
+    WCHAR exePath[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
+    if (len == 0 || len >= ARRAYSIZE(exePath)) {
+        return false;
+    }
+    const WCHAR* fileName = wcsrchr(exePath, L'\\');
+    fileName = fileName ? fileName + 1 : exePath;
+    return _wcsicmp(fileName, L"windhawk.exe") == 0;
+}
+
 // ---------------------------------------------------------------------------
 // Tool-mod launcher boilerplate (verbatim from Windhawk wiki)
 // ---------------------------------------------------------------------------
@@ -443,6 +454,10 @@ void WINAPI EntryPoint_Hook() {
 }
 
 BOOL Wh_ModInit() {
+    if (!IsWindhawkHostProcess()) {
+        return FALSE;
+    }
+
     DWORD sessionId;
     if (ProcessIdToSessionId(GetCurrentProcessId(), &sessionId) &&
         sessionId == 0) {
