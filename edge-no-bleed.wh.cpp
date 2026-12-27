@@ -7,7 +7,7 @@
 // @github          https://github.com/Dev-StudioCode
 // @homepage        https://github.com/Dev-StudioCode/Edge-No-Bleed
 // @include         windhawk.exe
-// @compilerOptions -ldwmapi -lgdi32 -lshell32 -ladvapi32
+// @compilerOptions -ldwmapi -lgdi32 -lshell32 -ladvapi32 -lole32
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -82,6 +82,7 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -189,28 +190,37 @@ static bool ReadDwmOverlayTestMode(DWORD* outVal) {
     return false;
 }
 
-static bool RunElevatedRegCommand(LPCWSTR args) {
+static bool RunElevatedCmdCommand(LPCWSTR cmdArgs) {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
     SHELLEXECUTEINFOW sei = {};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.lpVerb = L"runas";
-    sei.lpFile = L"reg.exe";
-    sei.lpParameters = args;
+    sei.lpFile = L"cmd.exe";
+    sei.lpParameters = cmdArgs;
     sei.nShow = SW_HIDE;
 
+    bool ok = false;
     if (!ShellExecuteExW(&sei)) {
-        Wh_Log(L"Elevated reg.exe launch cancelled or failed: %u", GetLastError());
-        return false;
-    }
-
-    if (sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 10000);
+        Wh_Log(L"Elevated cmd.exe launch cancelled or failed: %u", GetLastError());
+    } else if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
         DWORD exitCode = 1;
         GetExitCodeProcess(sei.hProcess, &exitCode);
         CloseHandle(sei.hProcess);
-        return exitCode == 0;
+        ok = (exitCode == 0);
+        if (!ok) {
+            Wh_Log(L"Elevated registry command exited with code %u", exitCode);
+        }
+    } else {
+        ok = true;
     }
-    return true;
+
+    if (SUCCEEDED(hrCom)) {
+        CoUninitialize();
+    }
+    return ok;
 }
 
 static bool WriteOverlayTestMode(bool enable) {
@@ -235,10 +245,11 @@ static bool WriteOverlayTestMode(bool enable) {
 
     if (openRes == ERROR_ACCESS_DENIED) {
         LPCWSTR args = enable
-                           ? L"add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" /v OverlayTestMode /t REG_DWORD /d 5 /f"
-                           : L"delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" /v OverlayTestMode /f";
-        return RunElevatedRegCommand(args);
+                           ? L"/c reg.exe add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" /v OverlayTestMode /t REG_DWORD /d 5 /f"
+                           : L"/c reg.exe delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" /v OverlayTestMode /f";
+        return RunElevatedCmdCommand(args);
     }
+    Wh_Log(L"RegOpenKeyExW(Dwm) failed with error %ld", openRes);
 
     return false;
 }
@@ -256,10 +267,12 @@ static void SyncMpoSetting(bool isSettingsChange) {
         if (!isSettingsChange && prompted != 0) {
             return;
         }
-        Wh_SetIntValue(L"mpoPromptedOn", 1);
         if (WriteOverlayTestMode(true)) {
+            Wh_SetIntValue(L"mpoPromptedOn", 1);
             Wh_SetIntValue(L"mpoOverlayDisabledByMod", 1);
             Wh_Log(L"Set OverlayTestMode=5; sign out or restart Windows for DWM to apply.");
+        } else if (!isSettingsChange) {
+            Wh_SetIntValue(L"mpoPromptedOn", 1);
         }
     } else {
         Wh_SetIntValue(L"mpoPromptedOn", 0);
