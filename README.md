@@ -26,7 +26,8 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 
 1. **Maximized Window Edge Clamping (Default On):** Measures visible frame bounds using `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` against `MONITORINFO::rcWork` and expands resizable maximized windows by the exact 1-2px discrepancy while safely skipping non-resizable and DPI-unaware fixed-canvas apps.
 2. **Seal Hidden Auto-Hide Taskbar Edge (Optional):** When enabled, tucks a collapsed auto-hide taskbar off-screen by its 1-6px peek strip and seals any 1-4px bottom client inset with a click-through, edge-matched cover strip, restoring it automatically when the cursor approaches that edge.
-3. **Disable Hardware Overlays for Video Bleed (Optional):** Sets `OverlayTestMode=5` under `HKLM\SOFTWARE\Microsoft\Windows\Dwm` (prompts once for admin if Windhawk is not elevated; requires Windows sign-out or restart) to eliminate hardware MPO video and hovered thumbnail edge seams.
+3. **Disable Hardware Overlays & Intel PSR2 (Optional):** Sets `OverlayTestMode=5` (`HKLM\SOFTWARE\Microsoft\Windows\Dwm`) and/or `PSR2Disable=1` on Intel Iris Xe/UHD adapters in a single one-time admin prompt (requires restart/sign-out) to eliminate hardware MPO video, hovered thumbnail, and bottom-edge seams permanently without needing Windows Energy Saver.
+4. **Disable Windows Transparency Effects (Optional):** Instantly sets `EnableTransparency=0` in `HKCU` (no admin or restart required) to match Energy Saver's DWM glass/acrylic suppression and restores your original setting automatically when disabled or unloaded.
 
 ---
 
