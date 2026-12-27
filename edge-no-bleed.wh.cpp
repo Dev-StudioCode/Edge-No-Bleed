@@ -516,12 +516,14 @@ static void SyncTaskbarSealingHook() {
 // ---------------------------------------------------------------------------
 
 static bool HasAutoHideTaskbarOnEdge(HMONITOR hMon, UINT edge) {
-    MONITORINFO mi = {sizeof(MONITORINFO)};
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(MONITORINFO);
     if (!GetMonitorInfoW(hMon, &mi)) {
         return false;
     }
 
-    APPBARDATA abd = {sizeof(APPBARDATA)};
+    APPBARDATA abd = {};
+    abd.cbSize = sizeof(APPBARDATA);
     abd.uEdge = edge;
     abd.rc = mi.rcMonitor;
 
@@ -882,19 +884,17 @@ static void UpdateBottomEdgeSealForMonitor(HMONITOR hMon) {
     }
 }
 
+static BOOL CALLBACK RefreshSealMonitorProc(HMONITOR hMon, HDC, LPRECT, LPARAM) {
+    UpdateBottomEdgeSealForMonitor(hMon);
+    return TRUE;
+}
+
 static void RefreshAllBottomEdgeSeals() {
     if (!g_settings.sealHiddenAutoHideTaskbarEdge) {
         HideAllEdgeSeals();
         return;
     }
-    for (const auto& [hTray, st] : g_tuckedTaskbars) {
-        if (IsWindow(hTray)) {
-            HMONITOR hMon = MonitorFromWindow(hTray, MONITOR_DEFAULTTONEAREST);
-            if (hMon) {
-                UpdateBottomEdgeSealForMonitor(hMon);
-            }
-        }
-    }
+    EnumDisplayMonitors(nullptr, nullptr, RefreshSealMonitorProc, 0);
 }
 
 static void CheckAndClampWindow(HWND hwnd) {
@@ -949,12 +949,13 @@ static void CheckAndClampWindow(HWND hwnd) {
         return;
     }
 
-    MONITORINFO mi = {sizeof(MONITORINFO)};
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(MONITORINFO);
     if (!GetMonitorInfoW(hMon, &mi)) {
         return;
     }
 
-    RECT rcFrame = {0};
+    RECT rcFrame = {};
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rcFrame, sizeof(rcFrame)))) {
         return;
     }
@@ -1006,7 +1007,7 @@ static void CheckAndClampWindow(HWND hwnd) {
     }
 
     if (adjustBottom > 0 || adjustRight > 0 || adjustLeft > 0 || adjustTop > 0) {
-        RECT rcWindow = {0};
+        RECT rcWindow = {};
         if (!GetWindowRect(hwnd, &rcWindow)) {
             return;
         }
@@ -1051,8 +1052,9 @@ static void CALLBACK WinEventProc(
         } else if (!IsEdgeSealWindowClass(hwnd)) {
             CheckAndClampWindow(hwnd);
             if (g_settings.sealHiddenAutoHideTaskbarEdge &&
-                (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_SHOW ||
-                 event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_SYSTEM_MOVESIZEEND)) {
+                (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MOVESIZEEND ||
+                 (event == EVENT_OBJECT_SHOW && IsZoomed(hwnd)) ||
+                 (event == EVENT_OBJECT_LOCATIONCHANGE && hwnd == GetForegroundWindow()))) {
                 HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 if (hMon) {
                     UpdateBottomEdgeSealForMonitor(hMon);
