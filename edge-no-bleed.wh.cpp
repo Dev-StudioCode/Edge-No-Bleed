@@ -105,6 +105,10 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 #define WINEVENT_SKIPOWNPROCESS 0x0002
 #endif
 
+#ifndef DWMWA_CLOAKED
+#define DWMWA_CLOAKED 14
+#endif
+
 // ---------------------------------------------------------------------------
 // Settings and State
 // ---------------------------------------------------------------------------
@@ -543,6 +547,12 @@ static bool IsShellOrDesktopWindow(HWND hwnd) {
 // Bottom Client-Gap Detection & Color Sampling (Auto-Hide Chromium Fix)
 // ---------------------------------------------------------------------------
 
+static bool IsWindowCloaked(HWND hwnd) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+           cloaked != 0;
+}
+
 static bool IsEdgeSealWindowClass(HWND hwnd) {
     WCHAR className[64];
     if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) > 0) {
@@ -551,8 +561,24 @@ static bool IsEdgeSealWindowClass(HWND hwnd) {
     return false;
 }
 
+static bool IsNonBlockingOverlayWindow(HWND hwnd) {
+    if (IsWindowCloaked(hwnd)) {
+        return true;
+    }
+    WCHAR className[64];
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) > 0) {
+        if (wcscmp(className, L"VirtualDesktopGestureSwitcher") == 0) {
+            return true;
+        }
+    }
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    return (exStyle & WS_EX_TRANSPARENT) != 0 &&
+           (exStyle & (WS_EX_TOOLWINDOW | WS_EX_LAYERED)) != 0;
+}
+
 static bool IsEligibleMaximizedWindow(HWND hwnd, HMONITOR targetMon) {
-    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsZoomed(hwnd)) {
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        !IsZoomed(hwnd) || IsWindowCloaked(hwnd)) {
         return false;
     }
     if (IsShellOrDesktopWindow(hwnd) || IsTaskbarWindow(hwnd) || IsEdgeSealWindowClass(hwnd)) {
@@ -747,7 +773,8 @@ static HWND FindTopMaximizedWindowOnMonitor(HMONITOR hMon, const RECT& stripRect
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
             continue;
         }
-        if (IsEdgeSealWindowClass(hwnd) || IsTaskbarWindow(hwnd) || IsShellOrDesktopWindow(hwnd)) {
+        if (IsEdgeSealWindowClass(hwnd) || IsTaskbarWindow(hwnd) ||
+            IsShellOrDesktopWindow(hwnd) || IsNonBlockingOverlayWindow(hwnd)) {
             continue;
         }
         if (IsEligibleMaximizedWindow(hwnd, hMon)) {
@@ -889,7 +916,7 @@ static void CheckAndClampWindow(HWND hwnd) {
         return;
     }
 
-    if (IsShellOrDesktopWindow(hwnd) || IsEdgeSealWindowClass(hwnd)) {
+    if (IsShellOrDesktopWindow(hwnd) || IsEdgeSealWindowClass(hwnd) || IsWindowCloaked(hwnd)) {
         return;
     }
 
