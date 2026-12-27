@@ -75,6 +75,12 @@ On Windows 10 and 11, users running dark-mode themes, IDEs, terminals, and brows
 - disableDwmMpoOverlays: false
   $name: 'Disable Hardware Overlays for Video Edge Bleed'
   $description: 'Sets DWM OverlayTestMode=5 in HKLM to eliminate 1px video and YouTube thumbnail hover bleed at fractional scaling. Prompts for admin once when toggled and requires a sign-out or restart.'
+- disableIntelPsr2: false
+  $name: 'Disable Intel Panel Self-Refresh 2 (PSR2)'
+  $description: 'Sets PSR2Disable=1 on Intel Iris Xe/UHD graphics to stop 125% scaling video and edge artifacts without needing Windows Energy Saver. Batches with MPO prompt and requires a restart.'
+- disableTransparencyEffects: false
+  $name: 'Disable Windows Transparency Effects'
+  $description: 'Disables DWM Acrylic/Mica transparency in HKCU instantly without Energy Saver or admin rights, restoring your original transparency setting when turned off or unloaded.'
 */
 // ==/WindhawkModSettings==
 
@@ -122,6 +128,8 @@ struct Settings {
     bool preserveAutoHideTaskbar = true;
     bool sealHiddenAutoHideTaskbarEdge = false;
     bool disableDwmMpoOverlays = false;
+    bool disableIntelPsr2 = false;
+    bool disableTransparencyEffects = false;
 } g_settings;
 
 struct WindowAdjustState {
@@ -163,6 +171,10 @@ static void LoadSettings() {
         Wh_GetIntSetting(L"sealHiddenAutoHideTaskbarEdge") != 0;
     g_settings.disableDwmMpoOverlays =
         Wh_GetIntSetting(L"disableDwmMpoOverlays") != 0;
+    g_settings.disableIntelPsr2 =
+        Wh_GetIntSetting(L"disableIntelPsr2") != 0;
+    g_settings.disableTransparencyEffects =
+        Wh_GetIntSetting(L"disableTransparencyEffects") != 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +293,239 @@ static void SyncMpoSetting(bool isSettingsChange) {
                 Wh_SetIntValue(L"mpoOverlayDisabledByMod", 0);
                 Wh_Log(L"Removed OverlayTestMode; sign out or restart Windows for DWM to restore MPO.");
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Intel PSR2 & Windows Transparency Toggles (Energy Saver Root-Cause Fix)
+// ---------------------------------------------------------------------------
+
+static bool FindIntelDisplayClassKey(WCHAR* outSubkeyPath, size_t outLen) {
+    const WCHAR* classRoot =
+        L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    HKEY hClass = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, classRoot, 0, KEY_ENUMERATE_SUB_KEYS, &hClass) !=
+        ERROR_SUCCESS) {
+        return false;
+    }
+
+    WCHAR subName[64] = {};
+    DWORD idx = 0;
+    bool found = false;
+    while (true) {
+        DWORD subLen = ARRAYSIZE(subName);
+        if (RegEnumKeyExW(hClass, idx++, subName, &subLen, nullptr, nullptr, nullptr, nullptr) !=
+            ERROR_SUCCESS) {
+            break;
+        }
+
+        WCHAR fullPath[256] = {};
+        swprintf_s(fullPath, L"%s\\%s", classRoot, subName);
+        HKEY hSub = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, fullPath, 0, KEY_QUERY_VALUE, &hSub) == ERROR_SUCCESS) {
+            WCHAR desc[256] = {};
+            DWORD type = 0;
+            DWORD cb = sizeof(desc);
+            if (RegQueryValueExW(hSub, L"DriverDesc", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(desc), &cb) == ERROR_SUCCESS &&
+                type == REG_SZ) {
+                for (WCHAR* p = desc; *p; p++) {
+                    if (*p >= L'A' && *p <= L'Z') {
+                        *p = static_cast<WCHAR>(*p + (L'a' - L'A'));
+                    }
+                }
+                if (wcsstr(desc, L"intel") != nullptr) {
+                    swprintf_s(outSubkeyPath, outLen, L"%s", fullPath);
+                    found = true;
+                }
+            }
+            RegCloseKey(hSub);
+        }
+        if (found) {
+            break;
+        }
+    }
+
+    RegCloseKey(hClass);
+    return found;
+}
+
+static bool ReadIntelPsr2Disable(const WCHAR* subkeyPath, DWORD* outVal) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkeyPath, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD data = 0;
+    DWORD cb = sizeof(data);
+    LONG res = RegQueryValueExW(hKey, L"PSR2Disable", nullptr, &type,
+                                reinterpret_cast<LPBYTE>(&data), &cb);
+    RegCloseKey(hKey);
+    if (res == ERROR_SUCCESS && type == REG_DWORD) {
+        *outVal = data;
+        return true;
+    }
+    return false;
+}
+
+static bool WriteIntelPsr2Disable(const WCHAR* subkeyPath, DWORD value) {
+    HKEY hKey = nullptr;
+    LONG openRes = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkeyPath, 0,
+                                 KEY_SET_VALUE | KEY_QUERY_VALUE, &hKey);
+    if (openRes == ERROR_SUCCESS) {
+        LONG res = RegSetValueExW(hKey, L"PSR2Disable", 0, REG_DWORD,
+                                  reinterpret_cast<const BYTE*>(&value), sizeof(value));
+        RegCloseKey(hKey);
+        return res == ERROR_SUCCESS;
+    }
+
+    if (openRes == ERROR_ACCESS_DENIED) {
+        WCHAR args[512] = {};
+        swprintf_s(args,
+                   L"/c reg.exe add \"HKLM\\%s\" /v PSR2Disable /t REG_DWORD /d %lu /f",
+                   subkeyPath, static_cast<unsigned long>(value));
+        return RunElevatedCmdCommand(args);
+    }
+
+    return false;
+}
+
+static void SyncHardwareDisplayTweaks(bool isSettingsChange) {
+    WCHAR intelSubkey[256] = {};
+    bool hasIntel = FindIntelDisplayClassKey(intelSubkey, ARRAYSIZE(intelSubkey));
+
+    // Batch MPO + Intel PSR2 into a single elevated cmd.exe prompt when both are enabled together.
+    DWORD curMpo = 0;
+    bool needMpoSet = g_settings.disableDwmMpoOverlays &&
+                      (!ReadDwmOverlayTestMode(&curMpo) || curMpo != 5);
+
+    DWORD curPsr = 0;
+    bool needPsrSet = hasIntel && g_settings.disableIntelPsr2 &&
+                      (!ReadIntelPsr2Disable(intelSubkey, &curPsr) || curPsr != 1);
+
+    if (needMpoSet && needPsrSet) {
+        int promptedMpo = Wh_GetIntValue(L"mpoPromptedOn", 0);
+        int promptedPsr = Wh_GetIntValue(L"psrPromptedOn", 0);
+        if (isSettingsChange || promptedMpo == 0 || promptedPsr == 0) {
+            // Try direct writes first in case Windhawk runs elevated; else single UAC batch.
+            HKEY hTest = nullptr;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\Dwm",
+                              0, KEY_SET_VALUE, &hTest) == ERROR_SUCCESS) {
+                RegCloseKey(hTest);
+                SyncMpoSetting(isSettingsChange);
+            } else {
+                WCHAR batchCmd[768] = {};
+                swprintf_s(
+                    batchCmd,
+                    L"/c reg.exe add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" /v OverlayTestMode /t REG_DWORD /d 5 /f && "
+                    L"reg.exe add \"HKLM\\%s\" /v PSR2Disable /t REG_DWORD /d 1 /f",
+                    intelSubkey);
+                if (RunElevatedCmdCommand(batchCmd)) {
+                    Wh_SetIntValue(L"mpoPromptedOn", 1);
+                    Wh_SetIntValue(L"mpoOverlayDisabledByMod", 1);
+                    Wh_SetIntValue(L"psrPromptedOn", 1);
+                    Wh_SetIntValue(L"psr2DisabledByMod", 1);
+                    Wh_Log(L"Applied OverlayTestMode=5 and PSR2Disable=1; restart or sign out to apply.");
+                } else if (!isSettingsChange) {
+                    Wh_SetIntValue(L"mpoPromptedOn", 1);
+                    Wh_SetIntValue(L"psrPromptedOn", 1);
+                }
+                return;
+            }
+        }
+    }
+
+    SyncMpoSetting(isSettingsChange);
+
+    if (!hasIntel) {
+        return;
+    }
+
+    int psrByMod = Wh_GetIntValue(L"psr2DisabledByMod", 0);
+    if (g_settings.disableIntelPsr2) {
+        if (!needPsrSet) {
+            return;
+        }
+        int prompted = Wh_GetIntValue(L"psrPromptedOn", 0);
+        if (!isSettingsChange && prompted != 0) {
+            return;
+        }
+        if (WriteIntelPsr2Disable(intelSubkey, 1)) {
+            Wh_SetIntValue(L"psrPromptedOn", 1);
+            Wh_SetIntValue(L"psr2DisabledByMod", 1);
+            Wh_Log(L"Set PSR2Disable=1 on Intel adapter; restart Windows to apply.");
+        } else if (!isSettingsChange) {
+            Wh_SetIntValue(L"psrPromptedOn", 1);
+        }
+    } else {
+        Wh_SetIntValue(L"psrPromptedOn", 0);
+        if (isSettingsChange && psrByMod != 0 && ReadIntelPsr2Disable(intelSubkey, &curPsr) && curPsr == 1) {
+            if (WriteIntelPsr2Disable(intelSubkey, 0)) {
+                Wh_SetIntValue(L"psr2DisabledByMod", 0);
+                Wh_Log(L"Restored PSR2Disable=0 on Intel adapter; restart Windows to apply.");
+            }
+        }
+    }
+}
+
+static bool ReadHkcuTransparency(DWORD* outVal) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD data = 1;
+    DWORD cb = sizeof(data);
+    LONG res = RegQueryValueExW(hKey, L"EnableTransparency", nullptr, &type,
+                                reinterpret_cast<LPBYTE>(&data), &cb);
+    RegCloseKey(hKey);
+    if (res == ERROR_SUCCESS && type == REG_DWORD) {
+        *outVal = data;
+        return true;
+    }
+    return false;
+}
+
+static bool WriteHkcuTransparency(DWORD val) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG res = RegSetValueExW(hKey, L"EnableTransparency", 0, REG_DWORD,
+                              reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    RegCloseKey(hKey);
+    if (res == ERROR_SUCCESS) {
+        SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                           reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+        return true;
+    }
+    return false;
+}
+
+static void SyncTransparencySetting(bool isUninit) {
+    int appliedByMod = Wh_GetIntValue(L"transparencyDisabledByMod", 0);
+
+    if (!isUninit && g_settings.disableTransparencyEffects) {
+        DWORD curVal = 1;
+        if (ReadHkcuTransparency(&curVal) && curVal != 0) {
+            if (appliedByMod == 0) {
+                Wh_SetIntValue(L"origEnableTransparency", static_cast<int>(curVal));
+            }
+            if (WriteHkcuTransparency(0)) {
+                Wh_SetIntValue(L"transparencyDisabledByMod", 1);
+            }
+        } else if (appliedByMod == 0) {
+            Wh_SetIntValue(L"origEnableTransparency", 0);
+        }
+    } else if (appliedByMod != 0) {
+        int origVal = Wh_GetIntValue(L"origEnableTransparency", 1);
+        if (WriteHkcuTransparency(static_cast<DWORD>(origVal))) {
+            Wh_SetIntValue(L"transparencyDisabledByMod", 0);
         }
     }
 }
@@ -1119,7 +1364,8 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
         if (!msg.hwnd && msg.message == kReloadSettingsMsg) {
             LoadSettings();
             SyncTaskbarSealingHook();
-            SyncMpoSetting(true);
+            SyncHardwareDisplayTweaks(true);
+            SyncTransparencySetting(false);
             EnumWindows(EnumWindowsProc, 0);
             RefreshAllBottomEdgeSeals();
             continue;
@@ -1202,7 +1448,8 @@ static DWORD WINAPI WorkerThread(LPVOID param) {
 BOOL WhTool_ModInit() {
     Wh_Log(L"Initializing Edge No Bleed Tool Process");
     LoadSettings();
-    SyncMpoSetting(false);
+    SyncHardwareDisplayTweaks(false);
+    SyncTransparencySetting(false);
 
     HANDLE readyEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     if (!readyEvent) {
@@ -1230,6 +1477,7 @@ void WhTool_ModSettingsChanged() {
 
 void WhTool_ModUninit() {
     Wh_Log(L"Uninitializing Edge No Bleed Tool Process");
+    SyncTransparencySetting(true);
     if (g_workerThread && g_workerThreadId) {
         PostThreadMessage(g_workerThreadId, WM_QUIT, 0, 0);
         WaitForSingleObject(g_workerThread, INFINITE);
