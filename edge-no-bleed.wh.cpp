@@ -2,7 +2,7 @@
 // @id              edge-no-bleed
 // @name            Edge No Bleed
 // @description     Eliminates 1-2px screen edge gaps where desktop wallpaper bleeds behind maximized windows.
-// @version         2.0.0
+// @version         2.0.1
 // @author          Dev-StudioCode
 // @github          https://github.com/Dev-StudioCode
 // @homepage        https://github.com/Dev-StudioCode/Edge-No-Bleed
